@@ -18,6 +18,8 @@ from rest_framework.response import Response
 
 class DispatchSaleOptions(AccountingAPIView):
     def check_access(self, request):
+        from .scope import company_id
+        require(company_id()==1,'Dispatch belongs to the original ERP company.')
         authorize(request.user, 'dispatch')
         authorize(request.user, 'invoice')
 
@@ -38,6 +40,7 @@ class DispatchSaleOptions(AccountingAPIView):
         return Response({'partyName':party.name if party else customer.name, 'partyId':party.pk if party else None,
             'balance':str(balance), 'reportingCurrency':book.currency, 'asOf':str(timezone.localdate()),
             'pendingPostings':PostingEvent.objects.filter(document__isnull=True,cancelled=False).count(),
+            'salesAccounts':list(Account.objects.filter(kind='income',cash=False,control=False).order_by('code').values('code','name')),
             'cashAccounts':list(Account.objects.filter(cash=True,control=False,kind='asset').order_by('code').values('code','name'))})
 
 
@@ -65,6 +68,8 @@ def settle_dispatch_sales(content, previous, user):
     for identity, dispatches in groups.items():
         first = dispatches[0]; sale = first['sale']; payment = sale['payment']
         require(isinstance(payment,dict) and payment.get('kind') in {'cash','credit'}, 'Choose Cash sale or Credit sale.')
+        sales_ledger=str(payment.get('salesLedger') or '4100')
+        require(Account.objects.filter(pk=sales_ledger,kind='income',cash=False,control=False).exists(),'Select an existing sales income ledger.')
         require(all(d.get('sale') == sale and d['orderId'] == first['orderId'] and d['date'] == first['date'] for d in dispatches), 'A sale must use one order, date and payment choice.')
         require(not any((d.get('sale') or {}).get('id') == identity for d in old.values()), 'This sale ID was already dispatched. Reload before starting another sale.')
         order, _ = order_line(first['orderId'], first['itemId'])
@@ -104,7 +109,8 @@ def settle_dispatch_sales(content, previous, user):
             'paymentTerms':'Paid at dispatch' if payment['kind']=='cash' else 'Credit sale',
             'currency':order['currency'],'taxRate':float(rate),'taxMode':mode,'discount':float(discount),'quotationDiscount':float(discount),
             'subtotal':float(subtotal),'tax':float(tax),'led':float(led),'total':float(total),'items':items,
-            'dispatchPayment':{'kind':payment['kind'],'fx':payment.get('fx')}}
+            'narration':str(first.get('remarks',''))[:2000],
+            'dispatchPayment':{'kind':payment['kind'],'fx':payment.get('fx'),'salesLedger':sales_ledger}}
         validate_invoices([*invoices,invoice],invoices,user)
         from .integration import shared_saved
         shared_saved('invoices',[*invoices,invoice],invoices,user)

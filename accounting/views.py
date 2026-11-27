@@ -9,6 +9,12 @@ from .reports import report, document_data
 
 
 def access(user, write=False, admin=False):
+    from .scope import company_id
+    from .models import CompanyMember
+    if company_id() != 1 and not (user.is_authenticated and (user.is_superuser or user.effective_role == 'admin')):
+        member = CompanyMember.objects.filter(company_id=company_id(),user=user).first()
+        if not member or (write and not member.can_write):
+            raise PermissionDenied('You do not have access to this company.')
     roles = {'admin'} if admin else {'admin','accounts'} if write else {'admin','accounts','project_manager','production_manager'}
     if not user.is_authenticated or not user.is_active or not user.effective_role or (not user.is_superuser and user.effective_role not in roles):
         raise PermissionDenied('Your account cannot perform this accounting action.')
@@ -18,21 +24,23 @@ class Bootstrap(AccountingAPIView):
     def get(self, request):
         access(request.user)
         b = Book.objects.first()
+        from .models import CostCentre
         from erp.models import Customer
-        return Response({'book': {'company':b.company,'currency':b.currency,'startDate':str(b.start_date),'fiscalMonth':b.fiscal_month,'valuation':b.valuation,'ledAccount':b.led_account,'closedThrough':str(b.closed_through) if b.closed_through else ''} if b else None,
-            'accounts':list(Account.objects.order_by('code').values('code','name','kind','cash','control','group_id','pnl_section')),
+        return Response({'book': {'id':b.pk,'company':b.company,'currency':b.currency,'startDate':str(b.start_date),'fiscalMonth':b.fiscal_month,'valuation':b.valuation,'ledAccount':b.led_account,'closedThrough':str(b.closed_through) if b.closed_through else ''} if b else None,
+            'accounts':list(Account.objects.order_by('code').values('code','name','kind','cash','control','is_current','group_id','pnl_section')),
             'parties':list(Party.objects.order_by('name').values('id','name','kind','source','group_id')),
             'groups':list(AccountGroup.objects.order_by('name').values('id','name','kind','parent_id')),
+            'costCentres':list(CostCentre.objects.values('id','name','category_id','parent_id')),
             'costCategories':list(CostCategory.objects.order_by('name').values('id','name')),
             'currencies':list(Currency.objects.order_by('code').values('code','name','symbol','decimal_places','show_in_millions','suffix_symbol','space_between','decimal_word','words_decimal_places')),
             'voucherTypes':list(VoucherType.objects.order_by('name').values('id','name','base_kind')),
-            'erpCustomers':list(Customer.objects.filter(is_active=True).order_by('name','pk').values('id','name')) if request.user.has_perm('erp.view_customer') else [],
-            'canCreateErpCustomer':request.user.has_perm('erp.add_customer'),
+            'erpCustomers':list(Customer.objects.filter(is_active=True).order_by('name','pk').values('id','name')) if b and b.pk==1 and request.user.has_perm('erp.view_customer') else [],
+            'canCreateErpCustomer':bool(b and b.pk==1 and request.user.has_perm('erp.add_customer')),
+            'canWrite':request.user.is_superuser or request.user.effective_role=='admin' or (request.user.effective_role=='accounts' and (not b or b.pk==1 or __import__('accounting.models',fromlist=['CompanyMember']).CompanyMember.objects.filter(company=b,user=request.user,can_write=True).exists())),
             'supportsManualCashSales':True,
             'supportsPaidPurchases':True,
             'receiptModes':[{'value':value,'label':label} for value,label in Document.ReceiptMode.choices],
             'purchaseMethods':[{'value':value,'label':label} for value,label in Document.PurchaseMethod.choices],
-            'canWrite':request.user.is_superuser or request.user.effective_role in {'admin','accounts'},
             'canConfigure':request.user.is_superuser or request.user.effective_role == 'admin'})
 
     @transaction.atomic
@@ -46,6 +54,8 @@ class Bootstrap(AccountingAPIView):
         require(type(month) is int and 1 <= month <= 12, 'Fiscal start month must be 1–12.')
         require(p.get('valuation') == 'weighted-average', 'This release supports moving weighted-average valuation.')
         Book.objects.create(company=text(p.get('company'),200),currency=p['currency'],start_date=day(p.get('startDate')),fiscal_month=month,created_by=request.user)
+        from .scope import company_id
+        for model in [AccountGroup,CostCategory,VoucherType,Account,Party]:model.all_objects.filter(company__isnull=True).update(company_id=company_id())
         for code,name,kind,cash in ACCOUNTS:
             Account.objects.create(code=code,name=name,kind=kind,cash=cash,control=code in {'1300','1400','1500','2100','2200','2300','1600'})
         from .masters import seed_masters
@@ -220,7 +230,10 @@ class Masters(AccountingAPIView):
             elif kind == 'voucher-types':
                 from .masters import BASE_VOUCHERS
                 require(p.get('baseKind') in BASE_VOUCHERS, 'Choose a supported voucher behaviour.')
-                obj = VoucherType.objects.create(name=text(p.get('name'),100),base_kind=p['baseKind'])
+                numbering=p.get('numbering','manual');require(numbering in {'manual','automatic'},'Choose manual or automatic numbering.')
+                padding=p.get('padding',6);next_number=p.get('nextNumber',1)
+                require(type(padding) is int and 1<=padding<=12 and type(next_number) is int and 1<=next_number<=10**12,'Enter a valid number width and start number.')
+                obj = VoucherType.objects.create(name=text(p.get('name'),100),base_kind=p['baseKind'],numbering=numbering,prefix=str(p.get('prefix',''))[:20],padding=padding,next_number=next_number)
             else:
                 raise ValidationError('Unknown master type.')
         except IntegrityError:
@@ -253,7 +266,7 @@ class VoucherDelete(AccountingAPIView):
     @transaction.atomic
     def delete(self, request, pk):
         access(request.user, write=True)
-        book = Book.objects.select_for_update().filter(pk=1).first()
+        book = Book.objects.select_for_update().first()
         require(book is not None, 'Configure the accounting book first.')
         voucher = Document.objects.select_for_update().filter(pk=pk).first()
         if voucher is None:
@@ -323,7 +336,7 @@ class ClosePeriod(AccountingAPIView):
     @transaction.atomic
     def post(self,request):
         access(request.user, admin=True)
-        b = Book.objects.select_for_update().filter(pk=1).first()
+        b = Book.objects.select_for_update().first()
         require(b is not None, 'Configure accounting first.')
         when = day(request.data.get('date'))
         require(when >= b.start_date and (not b.closed_through or when > b.closed_through), 'Close date must advance the existing lock.')
@@ -334,13 +347,13 @@ class ClosePeriod(AccountingAPIView):
 class PostingQueue(AccountingAPIView):
     def get(self,request):
         access(request.user)
-        rows = []
-        for event in PostingEvent.objects.filter(document__isnull=True,cancelled=False).order_by('created_at'):
-            payload = event.payload
+        from .receipt_costs import resolve_receipt_cost
+        rows=[]
+        for e in PostingEvent.objects.filter(document__isnull=True,cancelled=False).order_by('created_at'):
+            payload=resolve_receipt_cost(e.source,e.payload)
             needs_cost = payload.get('kind') == 'stock-receipt' and payload.get('value') in (None, '')
-            rows.append({'source':event.source,'payload':payload,
-                         'error':RECEIPT_COST_REQUIRED if needs_cost else event.error,
-                         'createdAt':event.created_at.isoformat()})
+            error=RECEIPT_COST_REQUIRED if needs_cost else '' if payload!=e.payload else e.error
+            rows.append({'source':e.source,'payload':payload,'error':error,'createdAt':e.created_at.isoformat()})
         return Response(rows)
 
     @transaction.atomic
@@ -348,7 +361,10 @@ class PostingQueue(AccountingAPIView):
         access(request.user,write=True)
         e=PostingEvent.objects.select_for_update().filter(pk=request.data.get('source'),document__isnull=True,cancelled=False).first()
         require(e is not None, 'Select an unposted source event.')
-        p=dict(e.payload)
+        from .receipt_costs import resolve_receipt_cost
+        p=resolve_receipt_cost(e.source,e.payload)
+        if p.get('kind')=='stock-receipt' and p.get('value') in (None,''):
+            p['value']=request.data.get('value')
         # Only genuinely absent inputs may be supplied; source quantities/prices
         # and identities cannot be overwritten from the accounting screen.
         if p.get('blocked'):
@@ -382,7 +398,7 @@ class TaxMapping(AccountingAPIView):
     def post(self,request):
         access(request.user,admin=True)
         from .services import account
-        b=Book.objects.select_for_update().filter(pk=1).first()
+        b=Book.objects.select_for_update().first()
         require(b is not None,'Configure accounting first.')
         code=request.data.get('ledAccount')
         require(account(code).kind=='liability','LED must map to a liability account.')
@@ -391,6 +407,11 @@ class TaxMapping(AccountingAPIView):
 
 
 class ImportMasters(AccountingAPIView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request,*args,**kwargs)
+        from .scope import company_id
+        require(company_id()==1,'Operational ERP source records belong to the original company. Use manual vouchers for this company.')
+
     @transaction.atomic
     def post(self,request):
         access(request.user,write=True)
@@ -402,6 +423,11 @@ class ImportMasters(AccountingAPIView):
 
 
 class PurchaseBills(AccountingAPIView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request,*args,**kwargs)
+        from .scope import company_id
+        require(company_id()==1,'Operational ERP source records belong to the original company. Use manual vouchers for this company.')
+
     def get(self,request):
         access(request.user)
         from erp.models import PurchaseOrder
@@ -422,7 +448,7 @@ class PurchaseBills(AccountingAPIView):
         from erp.models import PurchaseOrder
         from .models import DocumentLine
         from .services import ZERO, dec
-        b=Book.objects.select_for_update().filter(pk=1).first()
+        b=Book.objects.select_for_update().first()
         require(b is not None,'Configure accounting first.')
         order=PurchaseOrder.objects.select_for_update().filter(pk=request.data.get('purchaseOrder')).first()
         require(order is not None,'Select a saved purchase order.')
@@ -453,6 +479,11 @@ class PurchaseBills(AccountingAPIView):
 
 
 class CaptureSources(AccountingAPIView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request,*args,**kwargs)
+        from .scope import company_id
+        require(company_id()==1,'Operational ERP source records belong to the original company. Use manual vouchers for this company.')
+
     @transaction.atomic
     def post(self,request):
         access(request.user,write=True)

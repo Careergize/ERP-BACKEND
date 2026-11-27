@@ -124,3 +124,117 @@ class DispatchSaleTests(APITestCase):
         # Operational invoice validation rejects billing the same dispatch again.
         duplicate={**first_invoice,'id':'duplicate','number':'DUPLICATE'}
         r=self.put('invoices',invoices+[duplicate]);self.assertEqual(r.status_code,400,r.data)
+
+    def test_dashboard_sale_selected_ledger_tax_cost_and_reports_are_posted_once(self):
+        body=self.prepare()
+        from .models import Account, StockValue
+        from .services import post
+        Account.objects.create(code='4310',name='Packaging sales',kind='income')
+        post({'commandId':str(uuid4()),'kind':'stock-receipt','number':'OPEN-COST','date':self.today,'item':'finished:'+self.product.pk,'unit':'ctn','quantity':'10','value':'10','contra':'2300'},self.users['admin'])
+        body['dispatches'][0]['sale']['payment']['salesLedger']='4310'
+        body['dispatches'][0]['remarks']='Delivered packaging'
+        command=str(uuid4())
+        result=self.put('inventory-ledger',body,command,0)
+        self.assertEqual(result.status_code,200,result.data)
+        invoice=Document.objects.get(kind='invoice')
+        self.assertEqual(invoice.notes,'Delivered packaging')
+        self.assertEqual(JournalLine.objects.get(document=invoice,account_id='4310').credit,Decimal('3.80'))
+        self.assertEqual(JournalLine.objects.get(document=invoice,account_id='2200').credit,Decimal('0.68'))
+        self.assertEqual(self.balance(),Decimal('4.48'))
+        self.assertEqual(StockValue.objects.get(item='finished:'+self.product.pk).quantity,Decimal('8'))
+        self.assertEqual(StockValue.objects.get(item='finished:'+self.product.pk).value,Decimal('8'))
+        cost=PostingEvent.objects.get(source='dispatch:dispatch1')
+        self.assertIsNotNone(cost.document_id)
+        self.assertEqual(JournalLine.objects.get(document=cost.document,account_id='5100').debit,Decimal('2'))
+        self.assertEqual(PostingEvent.objects.filter(document__isnull=True).count(),0)
+        self.assertEqual(self.put('inventory-ledger',body,command,0).status_code,200)
+        self.assertEqual(Document.objects.filter(kind='invoice').count(),1)
+        self.assertEqual(StockValue.objects.get(item='finished:'+self.product.pk).quantity,Decimal('8'))
+        report=self.client.get('/api/accounting/reports/',{'start':self.today,'end':self.today})
+        self.assertEqual(report.status_code,200,report.data)
+        self.assertTrue(any(row['kind']=='invoice' for row in report.data['transactions']))
+
+    def test_dashboard_sale_rejects_non_sales_ledger_without_saving(self):
+        body=self.prepare();body['dispatches'][0]['sale']['payment']['salesLedger']='1100'
+        result=self.put('inventory-ledger',body)
+        self.assertEqual(result.status_code,400,result.data)
+        self.assertFalse(SharedEntry.objects.filter(pk='inventory-ledger').exists())
+        self.assertFalse(Document.objects.exists())
+
+    def test_simple_sales_tab_order_is_shared_with_accounterp_and_has_no_posting(self):
+        self.prepare()
+        from .stock_models import StockMaster, StockProduct, StockOrder
+        unit=StockMaster.objects.create(kind='unit',name='ctn')
+        product=StockProduct.objects.create(name='Packaging',sku='SIMPLE-SALE',unit=unit)
+        self.client.force_authenticate(self.users['receptionist'])
+        options=self.client.get('/api/accounting/sales-orders/')
+        self.assertEqual(options.status_code,200,options.data)
+        self.assertEqual(str(options.data['products'][0]['id']),str(product.pk))
+        payload={'product':product.pk,'number':'SO-SIMPLE','date':self.today,'requiredDate':self.today,'party':self.party.pk,'quantity':'5','unitPrice':'12','discount':'3','currency':'USD'}
+        result=self.client.post('/api/accounting/sales-orders/',payload,format='json')
+        self.assertEqual(result.status_code,201,result.data)
+        self.assertEqual(StockOrder.objects.get(pk=result.data['id']).kind,'sale')
+        self.assertEqual(self.client.get('/api/accounting/sales-orders/').data['orders'][0]['number'],'SO-SIMPLE')
+        self.assertFalse(Document.objects.exists())
+        self.assertEqual(self.client.post('/api/accounting/sales-orders/',payload,format='json').status_code,400)
+        self.assertEqual(StockOrder.objects.count(),1)
+        self.client.force_authenticate(self.users['admin'])
+        workspace=self.client.get('/api/accounting/stock-workspace/')
+        self.assertEqual(workspace.status_code,200,workspace.data)
+        self.assertEqual(workspace.data['orders'][0]['id'],result.data['id'])
+        self.client.force_authenticate(self.users['store_keeper'])
+        self.assertEqual(self.client.post('/api/accounting/sales-orders/',payload,format='json').status_code,403)
+
+    def test_sales_order_lists_existing_erp_inventory_and_links_without_copying_stock(self):
+        self.prepare()
+        from .stock_models import StockProduct, StockOrder, StockEntry, StockLayer
+        self.client.force_authenticate(self.users['receptionist'])
+        options=self.client.get('/api/accounting/sales-orders/')
+        self.assertEqual(options.status_code,200,options.data)
+        source='finished:'+self.product.pk
+        self.assertTrue(any(p['id']==source for p in options.data['products']))
+        self.assertFalse(StockProduct.objects.exists())
+        payload={'product':source,'number':'ERP-ITEM-ORDER','date':self.today,'requiredDate':self.today,'party':self.party.pk,'quantity':'2','unitPrice':'3','discount':'0','currency':'USD'}
+        result=self.client.post('/api/accounting/sales-orders/',payload,format='json')
+        self.assertEqual(result.status_code,201,result.data)
+        product=StockProduct.objects.get(source_reference=source)
+        self.assertEqual(product.unit.name,self.product.unit)
+        self.assertEqual(StockOrder.objects.get(pk=result.data['id']).product_id,product.pk)
+        self.assertFalse(StockEntry.objects.exists());self.assertFalse(StockLayer.objects.exists())
+        self.assertFalse(Document.objects.exists())
+        options=self.client.get('/api/accounting/sales-orders/').data
+        self.assertEqual(len([p for p in options['products'] if p['name']==self.product.name]),1)
+        payload['number']='ERP-ITEM-ORDER-2'
+        self.assertEqual(self.client.post('/api/accounting/sales-orders/',payload,format='json').status_code,201)
+        self.assertEqual(StockProduct.objects.count(),1)
+
+    def test_purchase_tab_order_uses_accounterp_supplier_and_order_ledger(self):
+        self.prepare()
+        from django.contrib.auth.models import Permission
+        from .stock_models import StockOrder
+        supplier=Party.objects.create(kind='supplier',name='Purchase supplier')
+        purchaser=self.users['receptionist']
+        purchaser.user_permissions.add(Permission.objects.get(codename='view_purchaseorder'),Permission.objects.get(codename='add_purchaseorder'))
+        self.client.force_authenticate(purchaser)
+        options=self.client.get('/api/accounting/purchase-orders/')
+        self.assertEqual(options.status_code,200,options.data)
+        self.assertCountEqual(options.data['customers'],[{'id':supplier.pk,'name':supplier.name},
+            {'id':Party.objects.get(kind='supplier',name='Supplier A').pk,'name':'Supplier A'}])
+        payload={'product':'finished:'+self.product.pk,'number':'PO-SHARED','date':self.today,'requiredDate':self.today,'party':supplier.pk,'quantity':'3','unitPrice':'25','discount':'5','currency':'USD'}
+        result=self.client.post('/api/accounting/purchase-orders/',payload,format='json')
+        self.assertEqual(result.status_code,201,result.data)
+        order=StockOrder.objects.get(pk=result.data['id'])
+        self.assertEqual(order.kind,'purchase');self.assertEqual(order.party_id,supplier.pk)
+        self.assertFalse(Document.objects.exists())
+        self.assertEqual(self.client.post('/api/accounting/purchase-orders/',payload,format='json').status_code,400)
+        self.assertEqual(StockOrder.objects.count(),1)
+        payload.update(number='WRONG-SUPPLIER',party=self.party.pk)
+        self.assertEqual(self.client.post('/api/accounting/purchase-orders/',payload,format='json').status_code,400)
+        self.client.force_authenticate(self.users['admin'])
+        workspace=self.client.get('/api/accounting/stock-workspace/')
+        self.assertTrue(any(row['id']==order.pk and row['kind']=='purchase' for row in workspace.data['orders']))
+        self.client.credentials(HTTP_X_ACCOUNTING_COMPANY='2')
+        self.assertEqual(self.client.get('/api/accounting/purchase-orders/').status_code,400)
+        self.client.credentials()
+        self.client.force_authenticate(self.users['production_operator'])
+        self.assertEqual(self.client.get('/api/accounting/purchase-orders/').status_code,403)

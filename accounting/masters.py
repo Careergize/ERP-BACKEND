@@ -4,6 +4,7 @@ from .models import AccountGroup, Currency, VoucherType
 BASE_VOUCHERS = {
     'receipt':'Receipt', 'payment':'Payment', 'invoice':'Sales', 'bill':'Purchase',
     'expense':'Expense', 'transfer':'Contra', 'journal':'Journal',
+    'credit-note':'Credit Note','debit-note':'Debit Note','stock-journal':'Stock Journal','physical':'Physical Stock','delivery':'Delivery Note','receipt-note':'Receipt Note','sale-order':'Sales Order','purchase-order':'Purchase Order',
 }
 
 

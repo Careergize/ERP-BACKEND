@@ -263,6 +263,36 @@ class AccountingTests(APITestCase):
         self.assertEqual(StockValue.objects.get(pk='raw:test').value,Decimal('30'))
         self.assertEqual(self.client.post('/api/accounting/posting-queue/',{'source':q.pk,'value':'30'},format='json').status_code,400)
 
+    def test_payment_to_general_ledger_records_expense_and_cash_once(self):
+        r=self.command('payment',ledgerAccount='6100',cashAccount='1100',amount='250',notes='Person selling a kit')
+        self.assertEqual(r.status_code,201,r.data)
+        doc=Document.objects.get(pk=r.data['id'])
+        self.assertIsNone(doc.party_id)
+        self.assertEqual(doc.journal.get(account_id='6100').debit,Decimal('250'))
+        self.assertEqual(doc.journal.get(account_id='1100').credit,Decimal('250'))
+        self.assertEqual(doc.journal.count(),2)
+        self.assertIsNone(r.data['unallocated'])
+        self.assertEqual(r.data['ledgerAccount'],'6100')
+        self.assertEqual(r.data['partyName'],'General expenses')
+        reverse=self.command('reverse',document=doc.pk,notes='Incorrect kit payment')
+        self.assertEqual(reverse.status_code,201,reverse.data)
+        reversal=Document.objects.get(pk=reverse.data['id'])
+        self.assertEqual(reversal.journal.get(account_id='6100').credit,Decimal('250'))
+        self.assertEqual(reversal.journal.get(account_id='1100').debit,Decimal('250'))
+
+    def test_payment_to_customer_debits_customer_control(self):
+        r=self.command('payment',party=self.customer,cashAccount='1100',amount='25')
+        self.assertEqual(r.status_code,201,r.data)
+        doc=Document.objects.get(pk=r.data['id'])
+        self.assertEqual(doc.journal.get(account_id='1300',party_id=self.customer).debit,Decimal('25'))
+        self.assertIsNone(r.data['unallocated'])
+
+    def test_general_payment_rejects_ambiguous_control_and_same_cash_ledgers(self):
+        for values in [dict(ledgerAccount='6100',party=self.supplier),dict(ledgerAccount='2100'),dict(ledgerAccount='1100'),dict(ledgerAccount='missing'),dict(ledgerAccount='6100',allocations=[{'bill':1,'amount':'1'}])]:
+            r=self.command('payment',cashAccount='1100',amount='25',**values)
+            self.assertEqual(r.status_code,400,r.data)
+        self.assertEqual(Document.objects.count(),0)
+
     def test_permissions_inactive_roles_and_setup_immutability(self):
         self.client.force_authenticate(self.accounts)
         self.assertEqual(self.client.get('/api/accounting/setup/').status_code,200)

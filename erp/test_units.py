@@ -61,3 +61,17 @@ class UnitTests(APITestCase):
         self.client.force_authenticate(reader)
         self.assertEqual(self.client.get('/api/units/').status_code, 200)
         self.assertEqual(self.client.post('/api/units/', {'code': 'new', 'name': 'New'}, format='json').status_code, 403)
+
+    def test_delete_unused_unit_and_protect_used_unit(self):
+        unit=Unit.objects.create(code='unused-delete',name='Unused')
+        self.assertEqual(self.client.patch(f'/api/units/{unit.pk}/',{'name':'Updated'},format='json').status_code,200)
+        self.assertEqual(self.client.delete(f'/api/units/{unit.pk}/').status_code,204)
+        kg=Unit.objects.get(code='kg')
+        self.document['lines'][0].update(unit='kg',unit_id=kg.pk)
+        result=self.client.post('/api/quotations/',self.document,format='json')
+        self.assertEqual(result.status_code,201,result.data)
+        self.assertEqual(self.client.delete(f'/api/units/{kg.pk}/').status_code,400)
+        reader=get_user_model().objects.create_user('unit-delete-reader')
+        reader.user_permissions.add(Permission.objects.get(codename='view_unit'))
+        self.client.force_authenticate(reader)
+        self.assertEqual(self.client.delete(f'/api/units/{kg.pk}/').status_code,403)

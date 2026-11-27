@@ -47,6 +47,21 @@ class CustomerViewSet(MasterViewSet):
 class UnitViewSet(MasterViewSet):
     queryset = Unit.objects.all()
     serializer_class = UnitSerializer
+    http_method_names = [*MasterViewSet.http_method_names, 'delete']
+
+    def perform_destroy(self, instance):
+        from django.apps import apps
+        from rest_framework.exceptions import ValidationError
+        from quotations.models import Quotation, QuotationDraft
+        for model in apps.get_models():
+            if any(field.name == 'unit' and field.get_internal_type() == 'CharField' for field in model._meta.fields):
+                if model._default_manager.filter(unit__iexact=instance.code).exists():
+                    raise ValidationError('This unit is in use. Deactivate it to keep existing inventory and document history.')
+        for model, field in ((Quotation, 'document'), (QuotationDraft, 'editor_data')):
+            for document in model.objects.values_list(field, flat=True).iterator():
+                if any(str(line.get('unit_id', line.get('unitId', ''))) == str(instance.pk) or str(line.get('unit', '')).lower() == instance.code.lower() for line in document.get('lines', [])):
+                    raise ValidationError('This unit is used in a quotation. Deactivate it instead.')
+        instance.delete()
 
     def get_queryset(self):
         queryset = super().get_queryset()

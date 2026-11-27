@@ -14,13 +14,17 @@ def enqueue(source, payload, user):
     event, _ = PostingEvent.objects.get_or_create(source=source, defaults={'payload':payload,'actor':user})
     if event.document_id or event.cancelled:
         return
+    from .receipt_costs import resolve_receipt_cost, readable_error
+    resolved=resolve_receipt_cost(source,event.payload)
+    if resolved!=event.payload:
+        event.payload=resolved;event.save(update_fields=['payload'])
     try:
         with transaction.atomic():
             require(not event.payload.get('blocked'), event.payload.get('blocked',''))
             doc = post(event.payload,user,source=source)
             event.document = doc; event.error = ''; event.save(update_fields=['document','error'])
     except (ValidationError, IntegrityError) as error:
-        event.error = str(error.detail) if isinstance(error,ValidationError) else 'A document/source number already exists. Reconcile the duplicate before posting.'
+        event.error = readable_error(error.detail) if isinstance(error,ValidationError) else 'A document/source number already exists. Reconcile the duplicate before posting.'
         event.save(update_fields=['error'])
 
 
@@ -52,6 +56,14 @@ def shared_saved(key, content, previous, user):
             payload={'kind':'invoice','number':r['number'],'date':r['date'],'currency':r['currency'],'party':party.pk if party else None,'items':items}
             if r.get('dispatchPayment'):
                 payload['fx'] = r['dispatchPayment'].get('fx','1')
+                sales_ledger=r['dispatchPayment'].get('salesLedger') or '4100'
+                from .models import Account
+                require(Account.objects.filter(pk=sales_ledger,kind='income',cash=False,control=False).exists(),'Select an existing sales income ledger.')
+                payload['entryMode']='item'
+                payload['salesperson']=str(order.data.get('marketingPersonName','')) if order else ''
+                payload['notes']=str(r.get('narration',''))[:2000]
+                for item in items:
+                    if item.get('item'):item['account']=sales_ledger
             if not customer: payload['blocked']='Map this invoice to its canonical customer before posting.'
             if led and not Book.objects.first().led_account: payload['blocked']='LED account mapping must be confirmed before posting this invoice.'
             enqueue('invoice:'+r['id'],payload,user)
@@ -79,12 +91,14 @@ def shared_saved(key, content, previous, user):
                     original.cancelled=True;original.error='Dispatch cancelled before financial posting; no cost journal was posted.'
                     original.save(update_fields=['cancelled','error'])
         old_movements={m['id'] for m in (previous or {}).get('movements',[])}
+        from .receipt_costs import recorded_cost
         for m in content.get('movements',[]):
             if m['id'] in old_movements or m.get('dispatchId') or m.get('reversalOf'):continue
             incoming=m['type']=='IN'
             enqueue('finished-movement:'+m['id'],{'kind':'stock-receipt' if incoming else 'stock-issue',
                 'number':'VAL-FG-'+m['id'],'date':m['date'],'item':'finished:'+m['productId'],
-                'unit':m['unit'],'quantity':str(m['quantity']),'contra':'1600' if m.get('jobCardId') else '2300' if incoming else '6100'},user)
+                'unit':m['unit'],'quantity':str(m['quantity']),'contra':'1600' if m.get('jobCardId') else '2300' if incoming else '6100',
+                **(recorded_cost(m) if incoming else {})},user)
 
 
 def purchase_received(order, user, note=None):

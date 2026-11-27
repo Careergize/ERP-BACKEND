@@ -18,11 +18,26 @@ def required_accounting_migrations():
 
 
 class AccountingAPIView(APIView):
+    def dispatch(self, request, *args, **kwargs):
+        from .scope import _company
+        raw = request.headers.get('X-Accounting-Company', '1')
+        selected = int(raw) if raw.isdigit() and 0 < int(raw) <= 2147483647 else 0
+        token = _company.set(selected)
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        finally:
+            _company.reset(token)
+
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         # Check access before disclosing service setup status. Import here avoids
         # a views/base-class cycle and preserves the existing role policy.
-        self.check_access(request)
+        from .scope import _company, company_id
+        from .views import access
+        from .models import Book
+        token=_company.set(1)
+        try: self.check_access(request)
+        finally: _company.reset(token)
         applied = set(MigrationRecorder.Migration.objects.filter(app='accounting').values_list('name', flat=True))
         if not required_accounting_migrations() <= applied:
             raise AccountingSchemaRequired(
@@ -30,6 +45,9 @@ class AccountingAPIView(APIView):
                 '`python manage.py migrate accounting`, then restart the backend service and retry. '
                 'Use the same environment and database as the running backend.'
             )
+        from rest_framework.exceptions import ValidationError
+        if company_id()!=1 and not Book.objects.exists():raise ValidationError('Select an existing company.')
+        self.check_access(request)
 
     def check_access(self, request):
         from .views import access
