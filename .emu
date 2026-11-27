@@ -1,0 +1,9 @@
+DJANGO_DEBUG=False
+DB_ENGINE=postgresql
+DB_HOST=database-test.cgh2cyak0sqg.us-east-1.rds.amazonaws.com
+DB_PORT=5432
+DB_NAME=postgres
+DB_USER=Navapackadmin
+DB_PASSWORD=navapack123
+DB_SSLMODE=verify-full
+DB_SSLROOTCERT=./global-bundle.pem
