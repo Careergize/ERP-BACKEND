@@ -2,21 +2,27 @@ from collections import defaultdict
 from decimal import Decimal
 from django.db.models import Sum
 from .models import Book, Account, Party, Document, JournalLine, StockValue, ValueMovement, CostAssignment, AccountGroup
+from .scope import scoped_key
 from .services import day, require, ZERO, outstanding
 
 
 def document_data(d, as_of=None):
+    payment_account = d.journal.select_related('account').filter(**({'debit__gt':0} if d.kind=='payment' else {'credit__gt':0})).first() if d.kind in {'payment','receipt'} and not d.party_id else None
     dated_allocations = [a for a in d.allocations.select_related('bill', 'item_line')
                          if not as_of or (a.date or d.date) <= as_of]
     allocations = [{'bill': a.bill_id, 'billNumber': a.bill.number, 'itemLine': a.item_line_id,
                     'amount': str(a.amount), 'items': [a.item_line.description] if a.item_line else list(a.bill.items.values_list('description', flat=True))}
                    for a in dated_allocations]
     return {'id': d.pk, 'kind': d.kind, 'number': d.number, 'date': str(d.date), 'party': d.party_id,
-        'partyName': d.party.name if d.party else '', 'currency': d.currency, 'fx': str(d.fx), 'total': str(d.total),
+        'partyName': d.party.name if d.party else payment_account.account.name if payment_account else '',
+        'ledgerAccount': payment_account.account_id if payment_account else None,
+        'currency': d.currency, 'fx': str(d.fx), 'total': str(d.total),
         'outstanding': str(outstanding(d, as_of)) if d.kind in {'invoice','bill'} else None,
-        'unallocated': str(d.total - sum((a.amount for a in dated_allocations), ZERO)) if d.kind in {'receipt','payment'} else None,
+        'unallocated': str(d.total - sum((a.amount for a in dated_allocations), ZERO)) if (d.kind=='receipt' and d.party and d.party.kind=='customer') or (d.kind=='payment' and d.party and d.party.kind=='supplier') else None,
         'reversed': hasattr(d, 'reversal') and (not as_of or d.reversal.date <= as_of), 'reversalOf': d.reversal_of_id, 'notes': d.notes, 'source': d.source,
         'actor': d.actor_id, 'createdAt': d.created_at.isoformat(), 'allocations': allocations,
+        'entryMode':d.entry_mode,'supplierInvoiceNumber':d.external_number,'supplierInvoiceDate':str(d.external_date) if d.external_date else None,'salesperson':d.salesperson,'dueDate':str(d.due_date) if d.due_date else None,'annualInterestRate':str(d.annual_interest_rate),'costCentre':d.cost_centre_id,'adjustmentOf':d.adjustment_of_id,
+        'salePayment':d.trade_payment if d.kind=='invoice' else None,'purchaseMethod':d.purchase_method,'receiptMode':d.receipt_mode,
         'voucherType':d.voucher_type_id, 'voucherTypeName':d.voucher_type.name if d.voucher_type else '',
         'costCategory':d.cost_category_id, 'costCategoryName':d.cost_category.name if d.cost_category else '',
         'journal': [{'id': j.pk, 'account': j.account_id, 'accountName': j.account.name, 'cash': j.account.cash,
@@ -26,7 +32,7 @@ def document_data(d, as_of=None):
         'costSource': ({'line': d.cost_assignment.source_line_id,
                         'document': d.cost_assignment.source_line.document.number}
                        if hasattr(d, 'cost_assignment') else None),
-        'items': [{'id': i.pk, 'item': i.item, 'description': i.description, 'quantity': str(i.quantity), 'unit': i.unit, 'price': str(i.price), 'net': str(i.net), 'tax': str(i.tax)} for i in d.items.all()]}
+        'items': [{'id': i.pk, 'taxComponents':i.tax_components,'originalLine':i.original_line_id, 'item': i.item, 'description': i.description, 'quantity': str(i.quantity), 'unit': i.unit, 'originalPrice':str(i.original_price or i.price),'discountRate':str(i.discount_rate),'price': str(i.price), 'net': str(i.net), 'tax': str(i.tax)} for i in d.items.all()]}
 
 
 def report(start, end, party=None, account_code=None):
@@ -56,7 +62,7 @@ def report(start, end, party=None, account_code=None):
             if p and p.kind == 'customer':
                 v = profitability[p.pk]
                 if l.account.kind == 'income': v[0] -= signed
-                elif l.account_id == '5100': v[1] += signed
+                elif l.account_id == scoped_key('5100'): v[1] += signed
                 else: v[2] += signed
                 profit_details.append({'customerId': p.pk, 'customer': p.name, 'date': str(l.document.date),
                     'document': l.document_id, 'number': l.document.number, 'account': l.account_id,
@@ -69,11 +75,11 @@ def report(start, end, party=None, account_code=None):
             b[0] += signed
         else:
             b[1] += l.debit; b[2] += l.credit
-        if l.party_id and l.account_id in {'1300','2100'}:
+        if l.party_id and l.account_id in {scoped_key('1300'),scoped_key('2100')}:
             p = customer[l.party_id]
             if l.document.date < start: p[0] += signed
             else: p[1] += l.debit; p[2] += l.credit
-        if (party and str(l.party_id) == str(party) and l.account_id in {'1300','2100'}) or (account_code and l.account_id == account_code):
+        if (party and str(l.party_id) == str(party) and l.account_id in {scoped_key('1300'),scoped_key('2100')}) or (account_code and l.account_id == account_code):
             running += signed
             if l.document.date < start:
                 opening += signed
@@ -117,7 +123,7 @@ def report(start, end, party=None, account_code=None):
                 'voucherType':original.voucher_type.name if original.voucher_type else original.kind,
                 'costCategory':original.cost_category.name if original.cost_category else 'Uncategorised',
                 'party': original.party.name if original.party else '', 'item': i.item, 'description': i.description,
-                'quantity': str(i.quantity*sign), 'unit': i.unit, 'price': str(i.price), 'net': str(i.net*sign), 'tax': str(i.tax*sign),
+                'quantity': str(i.quantity*sign), 'unit': i.unit, 'originalPrice':str(i.original_price or i.price),'discountRate':str(i.discount_rate),'price': str(i.price), 'net': str(i.net*sign), 'tax': str(i.tax*sign),
                 'currency': original.currency, 'baseNet': str(i.net*original.fx*sign), 'category': i.category.name if i.category else ''})
     inventory=[]
     for s in StockValue.objects.all():

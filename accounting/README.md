@@ -1,4 +1,134 @@
-# Finance and accounting — 27 October 2026
+# Finance and accounting
+
+### Reports & MIS follow-up — 25 November 2026
+
+All 39 requested views are available in the dashboard catalogue. `mis/` now
+provides separate Gross profit, Net profit and Cash flow analysis, exact
+`voucherIds` on financial/sales summaries, and opening/running/closing ledger
+balances. Planning/purchase/outstanding services provide their own evidence IDs.
+Earlier opening/comparison vouchers are read through scoped voucher detail.
+Closing balance drill-down includes all supporting history through report end;
+P&L drill-down covers the selected period. Customer/supplier identity is preserved
+even when names coincide. Cash flow uses net external cash per voucher, excluding
+contra transfers. Complete ERP order books are combined with tracked-stock order
+books without mixing their identities. No schema change is needed.
+
+Validation: 71 accounting/workflow tests passed, with focused checks of opening
+balances, prior-period evidence, exact summary IDs, duplicate ledger names and
+cash-flow transfer exclusion. Frontend build and Chromium catalogue/drill-down
+checks passed using synthetic data. Hosted deployment is unverified.
+
+## AccountERP expansion — 25 November 2026
+
+AccountERP now has a Tally-style blue/white gateway, function-key rail, searchable
+Go To (Alt+G), F2 period, F3 company, F4–F9 vouchers, yellow report selection,
+white ledger tables, and a two-part balance sheet. It remains custom Django/React
+software, not the licensed TallyPrime engine. Official references used:
+[TallyPrime](https://tallysolutions.com/tally-prime/),
+[keyboard shortcuts](https://help.tallysolutions.com/keyboard-shortcuts-tally-prime/),
+[report navigation](https://help.tallysolutions.com/tally-prime/reports-in-tallyprime/working-with-reports/).
+
+### Requested accounting coverage
+
+| Features | Implementation |
+| --- | --- |
+| Company creation / multiple companies | Companies screen, per-request X-Accounting-Company, company members; book-scoped chart, journals, documents, costs, inventory and reports. Existing records remain book 1. |
+| Chart / ledger management | Existing Masters groups, nested groups, customer/supplier subledgers, cash/bank/expense/general accounts; searchable voucher ledgers. |
+| Contra entries / contra vouchers | Existing cash/bank transfers, F4. |
+| Payment / receipt / sales / purchase / journal | Existing atomic posting engine, F5–F9, currencies, locked periods, idempotency and reversing entries. Payment accepts general accounts and both party types. |
+| Debit / credit notes | Partial original-line purchase/sales returns, original FX and proportional tax, quantity caps, outstanding adjustment and reversal. Physical returns require stock correction separately. |
+| Bill-wise / outstanding | Existing allocations/advances plus dated receivables/payables, ageing and currency-separated totals. |
+| Cost centres / categories | Category-linked hierarchical centres, voucher assignment, department performance and reversal preservation. |
+| Budgets | Ledger/centre/period budgets with create/update/delete API and actual/variance report. |
+| Interest | Due date + agreed annual rate captured on invoices/bills; simple actual/365 calculation on dated unpaid principal, including allocations, notes and reversals. Interest is reported, not automatically journalled. |
+| Multiple currencies | Existing explicit transaction FX, realized settlement differences, immutable original FX, per-currency outstanding and price lists. Currency display definitions are shared reference data. |
+
+### Requested inventory coverage
+
+| Features | Implementation |
+| --- | --- |
+| Items / groups / categories / units | Company stock masters and item variants; units never converted or merged automatically. |
+| Godowns / transfers / transfer documents | Company storage and job-worker locations, immutable transfer movements, downloadable transfer records. Transfers preserve ownership, quantity and value. |
+| Batches / expiry / serials | Required-item tracking flags, batch and serial selection, serial duplication checks, expiry-aware dispatch. |
+| Valuation | FIFO or pooled moving average, reconciled to inventory GL; valuation and units cannot change after movements. |
+| Stock journals / physical counts | Reason-required increases/decreases and counted quantity reconciliation, with GL effect. Negative posting and backdating after later movements are blocked. |
+| Reorder / price lists / discounts | Item minimum levels; customer/default prices with currency, validity dates and percent discount. Delivery accepts explicit net base-currency selling value or uses a matching price/order. |
+| Summary / ageing / movement / negative / batch profit / godown reports | As-of layer snapshots, dated movements, ageing buckets, reorder status, current negative exceptions, batch delivery revenue minus actual consumed costs, godown totals. |
+| Job work | Send/receive transfers to/from job-worker locations; company stock remains owned while at the processor. |
+| Purchase orders / sales orders | Company party/item orders, required date, quantities, price, discount, currency, receipts/deliveries and remaining quantity. |
+| Delivery / receipt notes | Numbered immutable stock entry documents with order bounds, source/destination, batch/serial, cost and notes. |
+| Additional cost allocation | Freight/handling added to unconsumed receipt layers and inventory/clearing without changing quantities. Late allocation after consumption/transfer is blocked. |
+
+The new stock workspace is a distinct subledger for newly entered tracked items.
+Existing ERP operational stock is not silently imported or duplicated; its original
+Stock/Raw Materials/production workflows and accounting source queue remain book 1.
+Opening tracked quantities must be reconciled explicitly before using this workspace.
+
+### Purchase and supplier coverage
+
+Supplier creation/updates, optional GSTIN/contact/other tax ID, internal quotation
+workflow (Draft → Requested → Received → Approved → Ordered), Admin approval and
+single conversion to a purchase order. Matched purchase invoices cannot exceed
+received/unbilled quantities and do not receive stock twice. Original purchase
+returns use debit notes. Existing payment allocations and advances retain bill/item
+traces. Supplier outstanding, payment history, supplier purchase totals, item purchase
+history/prices, order receipt/billing progress, input-tax history and landed costs
+are available. GST amounts are entered from approved source bills; no tax filing,
+GST portal validation or statutory recoverability determination is implemented.
+
+### Reports and MIS coverage
+
+Reports & MIS includes Balance Sheet, P&L, Trial Balance, monthly Cash Flow with
+inflow/outflow bars, Fund Flow, Day Book, Cash/Bank Books, General Ledger, Group
+Summary, ratios, sales register/customer/product/salesperson breakdowns, sales
+returns, sales order book, purchases by supplier/item, PO status, receivables/payables
+and ageing, stock summary/movement/godown/batch/ageing/reorder/valuation, gross/net
+profit, expense analysis, budgets/actuals, centre performance and equal-length prior
+period comparisons. Numeric values have voucher drill-down or underlying stock
+movement evidence. Current ratio and fund-flow classification require explicit
+current asset/liability classification. Zero-denominator ratios are unavailable.
+Salesperson is an entered attribution, never guessed from the posting user.
+
+### Validation and release limits
+
+68 isolated SQLite tests passed, including the existing 57 accounting regressions
+and 11 new workflow cases. Frontend typecheck/build and Chromium desktop/mobile
+checks passed. The schema upgrade was tested on a copy of the existing database;
+all original document columns and journal rows were preserved exactly. The local
+SQLite database was backed up before upgrading. No hosted deployment is verified.
+PostgreSQL is configurable via the existing DB_ENGINE/DB_* environment contract;
+real concurrent PostgreSQL testing remains outstanding.
+
+This release does not provide complete TallyPrime parity. Payroll, native Tally
+licensing/data compatibility, statutory GST/VAT filing/e-invoicing, connected banking,
+bank reconciliation/import, remote Tally services and every advanced report/view
+option are not implemented. Tax jurisdiction (UGX/VAT versus India GST or both)
+requires the user's answer before statutory work. Security/concurrency and deployment
+validation remain release gates, not implied by passing local tests.
+
+
+## Payment ledgers — 25 November 2026
+
+Payment commands accept either `party` (customer or supplier) or `ledgerAccount`
+(a non-control general ledger). Debit that ledger and credit `cashAccount`.
+Supplier payments retain bill allocation; general/customer payments are not
+reported as supplier advances. Same-account payments, direct control accounts,
+ambiguous targets and allocations without a matching supplier are rejected.
+No new migration is required. Local SQLite regression tests cover balanced
+payment/reversal, customer refunds and rejected targets; PostgreSQL and remote
+deployment are unverified.
+
+## Receipt posting schema repair — 25 November 2026
+
+Restored historical migrations 0009–0014 and their ledger seed dependency from
+commit c65a4ac, together with Document payment/method/receipt-mode fields. The
+local database already recorded these migrations, but the checkout omitted them;
+document inserts failed with `NOT NULL constraint failed: accounting_document.trade_payment`.
+No operational schema or accounting entries were changed. Both reported receipt
+events posted successfully on a disposable database copy using test costs.
+Django checks, accounting migration drift/plan checks, and the isolated queue
+exactly-once regression passed. Restart the backend using this source before
+retrying with approved costs; remote deployment is unverified.
 
 The active adjacent Backend now contains an accounting app. The frontend opens it
 at `/finance`; Accounts also sees it as the home workspace. This is implemented

@@ -10,6 +10,7 @@ from django.db import transaction
 from django.db.models import Sum, Q
 from rest_framework.exceptions import ValidationError
 
+from .scope import scoped_key, local_code
 from .models import Book, Account, Party, Document, DocumentLine, JournalLine, Allocation, StockValue, ValueMovement, CostAssignment, VoucherType, CostCategory
 
 ZERO = Decimal('0')
@@ -62,7 +63,7 @@ def text(value, limit=250):
 
 
 def account(code, kind=None, cash=None):
-    a = Account.objects.filter(pk=code).first()
+    a = Account.objects.filter(pk=scoped_key(code)).first()
     require(a is not None and (kind is None or a.kind == kind) and (cash is None or a.cash == cash), 'Select an appropriate account.')
     return a
 
@@ -75,9 +76,11 @@ def journal(doc, code, signed, party=None, foreign=ZERO):
 
 
 def outstanding(doc, as_of=None):
+    if doc.kind in {'invoice','bill'} and doc.trade_payment=='cash':return ZERO
     rows = doc.settlements.select_related('payment').all()
     allocated = sum((a.amount for a in rows if (not as_of or (a.date or a.payment.date) <= as_of) and (not hasattr(a.payment,'reversal') or (as_of and a.payment.reversal.date > as_of))), ZERO)
-    return doc.total - allocated
+    credits = sum((a.total for a in doc.adjustments.select_related('reversal') if (not as_of or a.date<=as_of) and (not hasattr(a,'reversal') or (as_of and a.reversal.date>as_of))),ZERO)
+    return max(ZERO,doc.total - allocated - credits)
 
 
 def unit_key(unit):
@@ -86,9 +89,11 @@ def unit_key(unit):
 
 
 def stock_move(doc, item, unit, qty, value=None):
+    require(not item.startswith('inventory:'),'Use Inventory management for tracked items so quantities and cost layers remain reconciled.')
     from .valuation_items import catalog_unit
     expected_unit = catalog_unit(item)
     require(not expected_unit or unit_key(unit) == unit_key(expected_unit), f'{item}: item unit is {expected_unit}; received {unit}. Select the item to use its automatic unit. No unit conversion is performed.')
+    item = scoped_key(item)
     stock = StockValue.objects.select_for_update().filter(pk=item).first()
     if not stock:
         require(qty > 0 and value is not None, f'Opening quantity/value required for {item}.')
@@ -115,7 +120,7 @@ def post(payload, user, source=None):
         raise ValidationError('Supply a valid commandId UUID and finite JSON fields.')
     # Serialize all commands against the book, including first writes, allocations,
     # period close and stock valuation. Keep this lock before reading balances.
-    book = Book.objects.select_for_update().filter(pk=1).first()
+    book = Book.objects.select_for_update().first()
     require(book is not None, 'Configure the accounting book first.')
     existing = Document.objects.filter(command=command).first()
     if existing:
@@ -124,7 +129,7 @@ def post(payload, user, source=None):
     if source:
         require(not Document.objects.filter(source=source).exists(), 'This source document is already posted.')
     kind = payload.get('kind')
-    require(kind in {'invoice', 'bill', 'receipt', 'payment', 'allocate', 'expense', 'transfer', 'opening', 'stock-receipt', 'stock-issue', 'reverse', 'assign-cost', 'journal'}, 'Unsupported accounting command.')
+    require(kind in {'invoice', 'bill', 'receipt', 'payment', 'allocate', 'expense', 'transfer', 'opening', 'stock-receipt', 'stock-issue', 'reverse', 'assign-cost', 'journal', 'credit-note', 'debit-note'}, 'Unsupported accounting command.')
     voucher_type = None; cost_category = None
     if payload.get('voucherType') not in (None, ''):
         require(type(payload['voucherType']) is int, 'Select a saved voucher type.')
@@ -142,9 +147,16 @@ def post(payload, user, source=None):
     require(currency == book.currency or 'fx' in payload, 'An explicit exchange rate is required for foreign currency.')
     require(currency != book.currency or fx == 1, 'Reporting currency exchange rate must be 1.')
     party = None
-    if kind in {'invoice', 'bill', 'receipt', 'payment', 'allocate'}:
+    payment_ledger = None
+    if kind in {'payment','receipt'} and payload.get('ledgerAccount'):
+        require(not payload.get('party'), 'Select one payment ledger.')
+        payment_ledger = account(payload['ledgerAccount'])
+        require(not payment_ledger.control, 'Select a party for a control ledger, or use its dedicated valuation workflow.')
+    elif kind=='invoice' and payload.get('salePayment')=='cash' and not payload.get('party'):
+        account(payload.get('cashAccount'),cash=True)
+    elif kind in {'invoice', 'bill', 'receipt', 'payment', 'allocate'}:
         party = Party.objects.filter(pk=payload.get('party')).first()
-        require(party is not None and (kind=='allocate' or party.kind == ('customer' if kind in {'invoice', 'receipt'} else 'supplier')), 'Select the correct customer or supplier.')
+        require(party is not None and (kind in {'allocate','payment','receipt'} or party.kind == ('customer' if kind in {'invoice', 'receipt'} else 'supplier')), 'Select the correct customer or supplier.')
     customer = None
     if payload.get('customer'):
         customer = Party.objects.filter(pk=payload['customer'], kind='customer').first()
@@ -156,7 +168,46 @@ def post(payload, user, source=None):
         number=text(payload.get('number'), 80), date=when, currency=currency, fx=fx, party=party,
         total=0, notes=str(payload.get('notes', ''))[:2000], actor=user,
         cash_class=payload.get('cashClass', 'operating'), voucher_type=voucher_type, cost_category=cost_category)
+    doc.entry_mode=str(payload.get('entryMode',''))[:12]
+    doc.external_number=str(payload.get('supplierInvoiceNumber',''))[:80]
+    doc.external_date=day(payload['supplierInvoiceDate']) if payload.get('supplierInvoiceDate') else None
+    require(not doc.external_date or doc.external_date<=when,'Supplier invoice date cannot be after the voucher date.')
     require(doc.cash_class in {'operating', 'investing', 'financing'}, 'Select a cash-flow classification.')
+    from .models import CostCentre
+    if payload.get('costCentre'):
+        centre=CostCentre.objects.filter(pk=payload['costCentre']).first()
+        require(centre is not None,'Select a cost centre in this company.')
+        require(not cost_category or centre.category_id==cost_category.pk,'Cost centre and category must match.')
+        doc.cost_centre=centre;doc.cost_category=centre.category
+    if kind=='bill' and payload.get('inventoryOrder'):
+        from .stock_models import StockOrder, StockEntry
+        order=StockOrder.objects.filter(pk=payload['inventoryOrder'],kind='purchase',cancelled=False,party=party).first()
+        require(order is not None and order.date<=when,'Select an earlier matching purchase order.')
+        require(order.currency==currency,'Use the purchase order currency.')
+        qty=sum((dec(row.get('quantity'),6,True) for row in payload.get('items',[])),ZERO)
+        received=StockEntry.objects.filter(order=order,kind='receipt',date__lte=when).aggregate(q=Sum('quantity'))['q'] or ZERO
+        billed=sum((line.quantity for d in order.bills.filter(kind='bill',reversal__isnull=True) for line in d.items.all()),ZERO)
+        require(qty+billed<=received,'Bill quantity exceeds received, unbilled purchase order quantity.')
+        require(all(row.get('item')==f'inventory:{order.product_id}' and row.get('unit')==order.product.unit.name for row in payload.get('items',[])),'Bill lines must match the purchase order product and unit.')
+        doc.purchase_order=order
+    if kind=='receipt' and payload.get('receiptMode'):
+        require(payload['receiptMode'] in {'advance','against-ref','new-ref','on-account'},'Choose a valid bill allocation mode.')
+        doc.receipt_mode=payload['receiptMode']
+        if doc.receipt_mode=='against-ref':require(party and party.kind=='customer' and payload.get('allocations'),'Select an outstanding invoice reference.')
+    if kind in {'invoice','bill'}:
+        payment_mode=payload.get('salePayment' if kind=='invoice' else 'purchasePayment')
+        require(payment_mode in (None,'cash','credit'),'Choose cash or credit.')
+        doc.trade_payment=payment_mode or ''
+        if kind=='bill' and payment_mode=='cash':
+            require(payload.get('purchaseMethod') in {'cash','bank-transfer','cheque','mobile-money','other'},'Choose a purchase payment method.')
+            doc.purchase_method=payload['purchaseMethod']
+    if kind=='invoice':doc.salesperson=str(payload.get('salesperson','')).strip()[:200]
+    if kind in {'invoice','bill'}:
+        doc.due_date=day(payload['dueDate']) if payload.get('dueDate') else when
+        require(doc.due_date>=when,'Due date cannot precede the voucher date.')
+        doc.annual_interest_rate=dec(payload.get('annualInterestRate','0'),4)
+        require(doc.annual_interest_rate<=10000,'Annual interest rate cannot exceed 10000%.')
+
     if kind in {'invoice', 'bill', 'expense'}:
         items = payload.get('items')
         require(isinstance(items, list) and 1 <= len(items) <= 200 and all(isinstance(i, dict) for i in items), 'Enter 1–200 item lines.')
@@ -166,40 +217,104 @@ def post(payload, user, source=None):
             net = dec(row['sourceNet']) if source and 'sourceNet' in row else money(qty * price)
             total += net + tax
             line = DocumentLine.objects.create(document=doc, item=str(row.get('item', ''))[:120],
-                description=text(row.get('description')), quantity=qty, unit=str(row.get('unit', ''))[:30], price=price, net=net, tax=tax)
+                description=text(row.get('description')), quantity=qty, unit=str(row.get('unit', ''))[:30], price=price,original_price=dec(row.get('originalPrice',str(price)),6),discount_rate=dec(row.get('discountRate','0'),4), net=net, tax=tax)
             if kind == 'invoice':
-                tax_account=row.get('taxAccount','2200') if source else '2200'
-                require(account(tax_account).kind=='liability','Sales tax must map to a liability account.')
-                journal(doc, '4100', -money(net * fx), party); journal(doc, tax_account, -money(tax * fx))
+                a=account((row.get('account') if payload.get('entryMode') in {'item','accounting'} else None) or payload.get('salesAccount') or '4100',kind='income')
+                journal(doc,a.pk,-money(net*fx),party)
+                default_tax=row.get('taxAccount','2200') if source else '2200'
             else:
                 target = row.get('account', '6100')
                 a = account(target)
-                require((not a.control and not a.cash and a.kind in {'expense', 'asset'}) or (kind == 'bill' and target == '2300'), 'Select an expense/asset category or goods-received clearing for a matched stock bill.')
+                require((not a.control and not a.cash and a.kind in {'expense', 'asset'}) or (kind == 'bill' and local_code(target) == '2300'), 'Select an expense/asset category or goods-received clearing for a matched stock bill.')
                 require(not customer or a.kind == 'expense', 'Customer costs must use expense categories, not assets or clearing.')
-                journal(doc, target, money(net * fx), customer); journal(doc, '1500', money(tax * fx))
-                line.category = a; line.save(update_fields=['category'])
+                journal(doc,target,money(net*fx),customer)
+                default_tax='1500'
+            line.category=a
+            components=row.get('taxComponents')
+            require(components is None or (isinstance(components,list) and len(components)<=8),'Use at most eight tax components.')
+            components=components if components is not None else ([{'account':default_tax,'amount':str(tax)}] if tax else [])
+            require(sum((dec(c.get('amount')) for c in components),ZERO)==tax,'Tax components must equal the line tax amount.')
+            saved=[]
+            for component in components:
+                tax_ledger=account(component.get('account'));amount=dec(component.get('amount'))
+                require(tax_ledger.kind=='liability' if kind=='invoice' else (tax_ledger.kind=='asset' and not tax_ledger.cash and (not tax_ledger.control or local_code(tax_ledger.pk)=='1500')),'Choose an output-tax liability or recoverable input-tax asset ledger.')
+                item={'account':tax_ledger.pk,'name':tax_ledger.name,'amount':str(amount)}
+                if component.get('rate') is not None:
+                    rate=dec(component['rate'],4);require(rate<=100 and money(net*rate/100)==amount,'Tax amount does not match the entered rate.')
+                    item['rate']=str(rate)
+                saved.append(item);journal(doc,tax_ledger.pk,money(amount*fx)*(-1 if kind=='invoice' else 1))
+            line.tax_components=saved;line.save(update_fields=['category','tax_components'])
         doc.total = money(total)
         require(doc.total > 0, 'Document total must be positive.')
-        control = '1300' if kind == 'invoice' else '2100' if kind == 'bill' else account(payload.get('cashAccount'), cash=True).pk
+        paid=(kind=='invoice' and payload.get('salePayment')=='cash') or (kind=='bill' and payload.get('purchasePayment')=='cash')
+        control=account(payload.get('cashAccount'),cash=True).pk if paid or kind=='expense' else '1300' if kind=='invoice' else '2100'
         signed = money(doc.total * fx) * (1 if kind == 'invoice' else -1)
         journal(doc, control, signed, party, doc.total * (1 if kind == 'invoice' else -1))
+    elif kind in {'credit-note','debit-note'}:
+        original=Document.objects.select_for_update().filter(pk=payload.get('document'),kind='invoice' if kind=='credit-note' else 'bill').first()
+        require(original is not None and original.date<=when and not hasattr(original,'reversal'),'Select an active earlier sales invoice or purchase bill in this company.')
+        require(currency==original.currency and fx==original.fx,'Use the original document currency and exchange rate.')
+        require(bool(doc.notes.strip()),'Record the return or adjustment reason.')
+        doc.party=original.party;doc.adjustment_of=original
+        doc.cost_centre=original.cost_centre;doc.cost_category=original.cost_category
+        rows=payload.get('items')
+        require(isinstance(rows,list) and 1<=len(rows)<=200,'Select original lines and returned quantities.')
+        seen=set();doc.total=ZERO
+        for row in rows:
+            line=original.items.filter(pk=row.get('originalLine')).first()
+            require(line is not None and line.pk not in seen,'Select each original line once.')
+            seen.add(line.pk);qty=dec(row.get('quantity'),6,True)
+            prior=DocumentLine.objects.filter(original_line=line).select_related('document__reversal')
+            active=[r for r in prior if not hasattr(r.document,'reversal')]
+            used=sum((r.quantity for r in active),ZERO)
+            require(qty+used<=line.quantity,'Return quantity exceeds the remaining original quantity.')
+            remaining=qty+used==line.quantity
+            net=line.net-sum((r.net for r in active),ZERO) if remaining else money(line.net*qty/line.quantity)
+            tax=line.tax-sum((r.tax for r in active),ZERO) if remaining else money(line.tax*qty/line.quantity)
+            DocumentLine.objects.create(document=doc,original_line=line,item=line.item,description=line.description,quantity=qty,unit=line.unit,price=line.price,net=net,tax=tax,category=line.category)
+            doc.total+=net+tax
+            sign=-1 if kind=='credit-note' else 1
+            target=(line.category_id or '4100') if kind=='credit-note' else line.category_id
+            require(target is not None,'Original purchase line has no ledger category.')
+            journal(doc,target,-sign*money(net*fx),original.party if kind=='credit-note' else None)
+            if line.tax_components:
+                budgets=[dec(c['amount'])-sum((dec(r.tax_components[i]['amount']) for r in active if len(r.tax_components)>i),ZERO) for i,c in enumerate(line.tax_components)]
+                left=tax;returned=[]
+                for i,component in enumerate(line.tax_components):
+                    preferred=left if i==len(budgets)-1 else money(tax*dec(component['amount'])/line.tax) if line.tax else ZERO
+                    part=max(ZERO,min(budgets[i],preferred),left-sum(budgets[i+1:],ZERO))
+                    require(part<=budgets[i] and part<=left,'Returned tax exceeds the original component.')
+                    left-=part;returned.append({**component,'amount':str(part)})
+                    journal(doc,component['account'],-sign*money(part*fx))
+                require(left==0,'Returned tax components do not balance.')
+                returned_line=doc.items.get(original_line=line);returned_line.tax_components=returned;returned_line.save(update_fields=['tax_components'])
+            elif tax:journal(doc,'2200' if kind=='credit-note' else '1500',-sign*money(tax*fx))
+        contra='1300' if kind=='credit-note' else '2100'
+        if original.trade_payment=='cash':
+            cash_line=original.journal.filter(account__cash=True).first()
+            require(cash_line is not None,'The original cash invoice has no cash/bank entry.')
+            contra=cash_line.account_id;doc.trade_payment='cash'
+        journal(doc,contra,(-1 if kind=='credit-note' else 1)*money(doc.total*fx),original.party,(-1 if kind=='credit-note' else 1)*doc.total)
     elif kind in {'receipt', 'payment', 'allocate'}:
         payment_doc=doc
         if kind=='allocate':
             payment_doc=Document.objects.select_for_update().filter(pk=payload.get('paymentDocument'),kind__in=['receipt','payment'],party=party,currency=currency,reversal__isnull=True).first()
             require(payment_doc is not None and payment_doc.date<=when and payment_doc.fx==fx,'Select an earlier active payment with the same party, currency and original FX rate.')
+            require(party.kind == ('customer' if payment_doc.kind=='receipt' else 'supplier'), 'This payment is not an allocatable supplier advance.')
             doc.total=ZERO
             sign=1 if payment_doc.kind=='receipt' else -1
         else:
             doc.total = dec(payload.get('amount'), positive=True)
             cash = account(payload.get('cashAccount'), cash=True)
+            require(not payment_ledger or payment_ledger.pk != cash.pk, 'Choose different payment and cash ledgers.')
             sign = 1 if kind == 'receipt' else -1
             journal(doc, cash.pk, money(doc.total * fx) * sign)
         # Full payment is recorded in the party control, with unapplied amounts
         # remaining explicit customer/supplier advances in the party ledger.
-        if kind!='allocate':journal(doc, '1300' if sign == 1 else '2100', -money(doc.total * fx) * sign, party, -doc.total * sign)
+        if kind!='allocate':journal(doc, payment_ledger.pk if payment_ledger else '1300' if party.kind=='customer' else '2100', -money(doc.total * fx) * sign, party, -doc.total * sign if party else ZERO)
         allocations = payload.get('allocations', [])
         require(isinstance(allocations, list) and len(allocations) <= 200, 'Invalid allocations.')
+        require(not allocations or (party and party.kind == ('customer' if sign==1 else 'supplier')), 'Bill allocations require the matching customer or supplier ledger.')
         used = ZERO
         for row in allocations:
             bill = Document.objects.select_for_update().filter(pk=row.get('bill'), kind='invoice' if sign==1 else 'bill', party=party, currency=currency, reversal__isnull=True).first()
@@ -258,8 +373,8 @@ def post(payload, user, source=None):
             require((debit > 0) != (credit > 0), 'Each opening line must have only a debit or a credit.')
             p = Party.objects.filter(pk=row.get('party')).first() if row.get('party') else None
             require(not row.get('party') or p is not None, 'Select a valid journal party.')
-            require(a.pk not in {'1300','2100'} or (p and p.kind == ('customer' if a.pk == '1300' else 'supplier')), 'Opening control balances require the correct party.')
-            require(a.pk != '1400', 'Inventory entries must use the valuation workflow.')
+            require(local_code(a.pk) not in {'1300','2100'} or (p and p.kind == ('customer' if local_code(a.pk) == '1300' else 'supplier')), 'Opening control balances require the correct party.')
+            require(local_code(a.pk) != '1400', 'Inventory entries must use the valuation workflow.')
             journal(doc, a.pk, debit-credit, p, debit-credit if p else ZERO)
         doc.total = sum((j.debit for j in doc.journal.all()), ZERO)
     elif kind in {'stock-receipt', 'stock-issue'}:
@@ -270,12 +385,20 @@ def post(payload, user, source=None):
         moved = stock_move(doc, item, unit, qty if kind == 'stock-receipt' else -qty, value)
         doc.total = abs(moved)
         contra = payload.get('contra', '2300' if kind == 'stock-receipt' else '5100')
-        require(contra in ({'2300','3100','1600'} if kind == 'stock-receipt' else {'5100','1600','6100'}), 'Select an approved stock contra account.')
+        require(local_code(contra) in ({'2300','3100','1600'} if kind == 'stock-receipt' else {'5100','1600','6100'}), 'Select an approved stock contra account.')
         require(not customer or (kind == 'stock-issue' and account(contra).kind == 'expense'), 'Customer stock costs require an expense issue.')
         journal(doc, '1400', moved); journal(doc, contra, -moved, customer)
     elif kind == 'reverse':
         original = Document.objects.select_for_update().filter(pk=payload.get('document')).first()
         require(original is not None and original.kind != 'reverse' and not Document.objects.filter(reversal_of=original).exists() and when >= original.date, 'Select an unreversed original document dated on or before reversal.')
+        from .bank_models import BankReconcileLink, BankCheque, BankDepositLine, BankPaymentInstruction
+        require(not BankReconcileLink.objects.filter(journal__document=original,active=True).exists(),'Unreconcile this voucher in Banking before reversing it.')
+        require(not BankCheque.objects.filter(journal__document=original,status__in=['issued','stopped']).exists(),'Cancel or dishonour the cheque in Banking before reversing its voucher.')
+        require(not BankDepositLine.objects.filter(journal__document=original,deposit__cancelled=False).exists(),'Void the deposit slip before reversing this receipt.')
+        require(not BankPaymentInstruction.objects.filter(journal__document=original,status__in=['submitted','confirmed']).exists(),'Record the bank rejection or undo confirmed reconciliation before reversing this payment.')
+        require(not (original.source or '').startswith('stock-entry:'),'Use a physical stock or stock journal correction in Inventory; its layers must change with the accounts.')
+        require(not original.stock_entries.exists(),'Use a linked debit/credit note so the invoice and its physical stock are corrected together.')
+        require(not original.adjustments.filter(reversal__isnull=True).exists(),'Reverse active debit/credit notes first.')
         require(not original.settlements.filter(payment__reversal__isnull=True).exists(), 'Reverse allocated payments before reversing an invoice/bill.')
         require(not CostAssignment.objects.filter(source_line__document=original).filter(
                     Q(document__reversal__isnull=True) | Q(document__reversal__date__gt=when)).exists(),
@@ -292,6 +415,7 @@ def post(payload, user, source=None):
         require(bool(doc.notes.strip()), 'A reversal reason is required.')
         doc.reversal_of = original; doc.total = original.total; doc.currency = original.currency; doc.fx = original.fx; doc.party = original.party; doc.cash_class = original.cash_class
         doc.cost_category = original.cost_category
+        doc.cost_centre = original.cost_centre
         for line in original.journal.all():
             journal(doc, line.account_id, line.credit-line.debit, line.party, -line.foreign_amount)
         # Later application of an advance can have its own FX settlement journal.
@@ -302,7 +426,7 @@ def post(payload, user, source=None):
     balances = doc.journal.aggregate(dr=Sum('debit'), cr=Sum('credit'))
     # Explicit rounding account handles only cent differences produced by line FX.
     diff = (balances['dr'] or ZERO) - (balances['cr'] or ZERO)
-    if diff and kind in {'invoice','bill','expense'} and abs(diff) <= CENT * 200:
+    if diff and kind in {'invoice','bill','expense','credit-note','debit-note'} and abs(diff) <= CENT * 200:
         journal(doc, '4200', -diff)
     balances = doc.journal.aggregate(dr=Sum('debit'), cr=Sum('credit'))
     require((kind=='allocate' and not balances['dr'] and not balances['cr']) or (balances['dr'] and balances['dr'] == balances['cr']), 'Journal must balance and contain a nonzero posting.')

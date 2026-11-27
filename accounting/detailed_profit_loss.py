@@ -11,12 +11,14 @@ SECTIONS = [('sales','Sales accounts'),('cost_of_sales','Cost of goods sold'),('
             ('unclassified_income','Unclassified income'),('unclassified_expense','Unclassified expenses')]
 
 
-def section_for(account):
-    if account.code == '4100': return 'sales'
-    if account.code == '5100': return 'cost_of_sales'
+def section_for(account, sales_accounts=None):
+    from .scope import local_code
+    code=local_code(account.code)
+    if code == '4100' or account.pk in (sales_accounts or set()): return 'sales'
+    if code == '5100': return 'cost_of_sales'
     allowed = {'sales','other_income'} if account.kind == 'income' else {'cost_of_sales','direct_expense','indirect_expense'}
     if account.pnl_section in allowed: return account.pnl_section
-    if account.code == '4200' and account.kind == 'income': return 'other_income'
+    if code == '4200' and account.kind == 'income': return 'other_income'
     return 'unclassified_'+account.kind
 
 
@@ -46,6 +48,8 @@ def detailed_profit_loss(start, end, customer=None):
     snapshot=SharedEntry.objects.filter(pk='invoices').first()
     payment_types={i['id']:(i.get('dispatchPayment') or {}).get('kind') for i in (snapshot.content if snapshot else [])}
     groups={g.pk:g for g in AccountGroup.objects.all()}
+    from .models import DocumentLine
+    sales_accounts=set(DocumentLine.objects.filter(document__kind='invoice',document__date__lte=end,category__isnull=False).values_list('category_id',flat=True))
     accounts={}; totals=defaultdict(lambda:ZERO); split=defaultdict(lambda:ZERO)
     unassigned_income=ZERO;unassigned_expense=ZERO
     lines=JournalLine.objects.filter(document__date__range=(start,end),account__kind__in=['income','expense']).select_related(
@@ -57,13 +61,13 @@ def detailed_profit_loss(start, end, customer=None):
             if line.account.kind=='income':unassigned_income+=amount
             else:unassigned_expense+=amount
         if selected and (party is None or party.pk!=selected.pk):continue
-        section=section_for(line.account);totals[section]+=amount
+        section=section_for(line.account,sales_accounts);totals[section]+=amount
         row=accounts.setdefault(line.account_id,{'code':line.account_id,'name':line.account.name,'section':section,
             'group':group_path(line.account,groups),'amount':ZERO,'entries':[]})
         row['amount']+=amount
         original=line.document.reversal_of if line.document.reversal_of_id else line.document
         source=original.source or ''
-        payment=payment_types.get(source[len('invoice:'):]) if source.startswith('invoice:') else None
+        payment=original.trade_payment or (payment_types.get(source[len('invoice:'):]) if source.startswith('invoice:') else None)
         payment=payment if payment in {'cash','credit'} else 'unclassified'
         if section=='sales':split[payment]+=amount
         row['entries'].append({'line':line.pk,'document':line.document_id,'number':line.document.number,'date':str(line.document.date),

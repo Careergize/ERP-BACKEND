@@ -1,3 +1,4 @@
+from .scope import ScopedManager, company_id, scoped_key
 from django.conf import settings
 from django.db import models
 from django.core.validators import MaxValueValidator
@@ -13,7 +14,7 @@ class AppendOnlyQuerySet(models.QuerySet):
 
 
 class AppendOnlyRow(models.Model):
-    objects = AppendOnlyQuerySet.as_manager()
+    objects = ScopedManager.from_queryset(AppendOnlyQuerySet)()
 
     class Meta:
         abstract = True
@@ -28,7 +29,9 @@ class AppendOnlyRow(models.Model):
 
 
 class Book(models.Model):
-    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    id = models.BigAutoField(primary_key=True)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     company = models.CharField(max_length=200)
     currency = models.CharField(max_length=3)
     start_date = models.DateField()
@@ -40,19 +43,25 @@ class Book(models.Model):
 
 
 class AccountGroup(models.Model):
+    company = models.ForeignKey(Book, default=company_id, null=True, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     name = models.CharField(max_length=150)
     kind = models.CharField(max_length=12, choices=[(v, v) for v in ['asset', 'liability', 'equity', 'income', 'expense']])
     parent = models.ForeignKey('self', null=True, blank=True, related_name='children', on_delete=models.PROTECT)
 
     class Meta:
-        constraints = [models.UniqueConstraint(Lower('name'), name='accounting_group_name_unique')]
+        constraints = [models.UniqueConstraint(Lower('name'), 'company', name='accounting_group_name_unique')]
 
 
 class CostCategory(models.Model):
+    company = models.ForeignKey(Book, default=company_id, null=True, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     name = models.CharField(max_length=150)
 
     class Meta:
-        constraints = [models.UniqueConstraint(Lower('name'), name='accounting_cost_category_unique')]
+        constraints = [models.UniqueConstraint(Lower('name'), 'company', name='accounting_cost_category_unique')]
 
 
 class Currency(models.Model):
@@ -69,44 +78,100 @@ class Currency(models.Model):
 
 
 class VoucherType(models.Model):
+    company = models.ForeignKey(Book, default=company_id, null=True, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     name = models.CharField(max_length=100)
     base_kind = models.CharField(max_length=25)
+    numbering = models.CharField(max_length=10,default='manual')
+    prefix = models.CharField(max_length=20,blank=True)
+    next_number = models.PositiveBigIntegerField(default=1)
+    padding = models.PositiveSmallIntegerField(default=4)
 
     class Meta:
-        constraints = [models.UniqueConstraint(Lower('name'), name='accounting_voucher_type_unique')]
+        constraints = [models.UniqueConstraint(Lower('name'), 'company', name='accounting_voucher_type_unique')]
 
 
 class Account(models.Model):
+    company = models.ForeignKey(Book, default=company_id, null=True, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     pnl_section = models.CharField(max_length=24, blank=True, default='', choices=[('', 'Unclassified'), ('sales','Sales'), ('cost_of_sales','Cost of goods sold'), ('direct_expense','Direct expenses'), ('indirect_expense','Indirect expenses'), ('other_income','Indirect income')])
     code = models.CharField(max_length=30, primary_key=True)
     name = models.CharField(max_length=150)
     kind = models.CharField(max_length=12, choices=[(v, v) for v in ['asset', 'liability', 'equity', 'income', 'expense']])
     cash = models.BooleanField(default=False)
+    is_current = models.BooleanField(default=False)
     control = models.BooleanField(default=False)
     group = models.ForeignKey(AccountGroup, null=True, blank=True, on_delete=models.PROTECT, related_name='accounts')
 
 
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            self.code = scoped_key(self.code)
+        return super().save(*args, **kwargs)
+
+
 class Party(models.Model):
+    company = models.ForeignKey(Book, default=company_id, null=True, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
+    gstin = models.CharField(max_length=15,blank=True)
+    tax_registration = models.CharField(max_length=50,blank=True)
+    contact = models.CharField(max_length=200,blank=True)
     name = models.CharField(max_length=200)
     kind = models.CharField(max_length=10, choices=[('customer', 'Customer'), ('supplier', 'Supplier')])
     source = models.CharField(max_length=100, unique=True, null=True)
     group = models.ForeignKey(AccountGroup, null=True, blank=True, on_delete=models.PROTECT, related_name='parties')
 
 
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            self.source = scoped_key(self.source)
+        return super().save(*args, **kwargs)
+
+
 class Document(models.Model):
-    objects = AppendOnlyQuerySet.as_manager()
+    company = models.ForeignKey(Book, default=company_id, on_delete=models.PROTECT)
+    all_objects = models.Manager()
+    class PurchaseMethod(models.TextChoices):
+        CASH = 'cash', 'Cash'
+        BANK_TRANSFER = 'bank-transfer', 'Bank transfer'
+        CHEQUE = 'cheque', 'Cheque'
+        MOBILE_MONEY = 'mobile-money', 'Mobile money'
+        OTHER = 'other', 'Other'
+
+    class ReceiptMode(models.TextChoices):
+        ADVANCE = 'advance', 'Advance'
+        AGAINST_REF = 'against-ref', 'Against Ref'
+        NEW_REF = 'new-ref', 'New Ref'
+        ON_ACCOUNT = 'on-account', 'On Account'
+
+    objects = ScopedManager.from_queryset(AppendOnlyQuerySet)()
     command = models.UUIDField(unique=True)
     digest = models.CharField(max_length=64)
-    source = models.CharField(max_length=180, unique=True, null=True)
+    source = models.CharField(max_length=180, null=True)
     kind = models.CharField(max_length=25)
-    number = models.CharField(max_length=80, unique=True)
+    number = models.CharField(max_length=80)
     date = models.DateField()
     party = models.ForeignKey(Party, null=True, on_delete=models.PROTECT)
     currency = models.CharField(max_length=3)
     fx = models.DecimalField(max_digits=24, decimal_places=8, default=1)
+    purchase_order = models.ForeignKey('StockOrder',null=True,blank=True,on_delete=models.PROTECT,related_name='bills')
+    entry_mode = models.CharField(max_length=12,blank=True)
+    external_number = models.CharField(max_length=80,blank=True)
+    external_date = models.DateField(null=True,blank=True)
+    salesperson = models.CharField(max_length=200,blank=True)
+    due_date = models.DateField(null=True, blank=True)
+    annual_interest_rate = models.DecimalField(max_digits=9, decimal_places=4, default=0)
+    adjustment_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='adjustments')
+    cost_centre = models.ForeignKey('CostCentre', null=True, blank=True, on_delete=models.PROTECT)
     total = models.DecimalField(max_digits=24, decimal_places=2)
     notes = models.TextField(blank=True)
     cash_class = models.CharField(max_length=15, default='operating')
+    trade_payment = models.CharField(max_length=6, choices=[('cash', 'Cash'), ('credit', 'Credit')], blank=True, default='')
+    receipt_mode = models.CharField(max_length=11, choices=ReceiptMode.choices, blank=True, default='')
+    purchase_method = models.CharField(max_length=14, choices=PurchaseMethod.choices, blank=True, default='')
     voucher_type = models.ForeignKey(VoucherType, null=True, blank=True, on_delete=models.PROTECT)
     cost_category = models.ForeignKey(CostCategory, null=True, blank=True, on_delete=models.PROTECT)
     reversal_of = models.OneToOneField('self', null=True, on_delete=models.PROTECT, related_name='reversal')
@@ -115,6 +180,7 @@ class Document(models.Model):
 
     class Meta:
         ordering = ['date', 'id']
+        constraints = [models.UniqueConstraint(fields=['company','number'],name='accounting_company_number'), models.UniqueConstraint(fields=['company','source'],name='accounting_company_source')]
 
     def save(self, *args, **kwargs):
         if self.pk and type(self).objects.filter(pk=self.pk).exclude(total=0).exists():
@@ -126,11 +192,16 @@ class Document(models.Model):
 
 
 class DocumentLine(models.Model):
+    objects = ScopedManager()
+    tax_components = models.JSONField(default=list)
+    original_line = models.ForeignKey('self',null=True,blank=True,on_delete=models.PROTECT,related_name='return_lines')
     document = models.ForeignKey(Document, related_name='items', on_delete=models.PROTECT)
     item = models.CharField(max_length=120, blank=True)
     description = models.CharField(max_length=250)
     quantity = models.DecimalField(max_digits=24, decimal_places=6)
     unit = models.CharField(max_length=30, blank=True)
+    original_price = models.DecimalField(max_digits=24,decimal_places=6,default=0)
+    discount_rate = models.DecimalField(max_digits=7,decimal_places=4,default=0)
     price = models.DecimalField(max_digits=24, decimal_places=6)
     net = models.DecimalField(max_digits=24, decimal_places=2)
     tax = models.DecimalField(max_digits=24, decimal_places=2, default=0)
@@ -172,12 +243,21 @@ class CostAssignment(AppendOnlyRow):
 
 
 class StockValue(models.Model):
+    company = models.ForeignKey(Book, default=company_id, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     # Valuation identity includes physical namespace and exact unit.
     item = models.CharField(max_length=120, primary_key=True)
     unit = models.CharField(max_length=30)
     quantity = models.DecimalField(max_digits=24, decimal_places=6, default=0)
     value = models.DecimalField(max_digits=24, decimal_places=2, default=0)
     last_date = models.DateField()
+
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            self.item = scoped_key(self.item)
+        return super().save(*args, **kwargs)
 
 
 class ValueMovement(AppendOnlyRow):
@@ -188,6 +268,9 @@ class ValueMovement(AppendOnlyRow):
 
 
 class PostingEvent(models.Model):
+    company = models.ForeignKey(Book, default=company_id, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    all_objects = models.Manager()
     source = models.CharField(max_length=180, primary_key=True)
     payload = models.JSONField()
     document = models.OneToOneField(Document, null=True, on_delete=models.PROTECT)
@@ -195,3 +278,62 @@ class PostingEvent(models.Model):
     cancelled = models.BooleanField(default=False)
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            self.source = scoped_key(self.source)
+        return super().save(*args, **kwargs)
+
+
+
+class CompanyMember(models.Model):
+    company = models.ForeignKey(Book, on_delete=models.CASCADE, related_name='members')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    can_write = models.BooleanField(default=False)
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['company','user'], name='accounting_company_member')]
+
+
+class CostCentre(models.Model):
+    company = models.ForeignKey(Book, default=company_id, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    name = models.CharField(max_length=150)
+    category = models.ForeignKey(CostCategory, on_delete=models.PROTECT)
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT)
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['company','name'], name='accounting_centre_name')]
+
+
+class Budget(models.Model):
+    company = models.ForeignKey(Book, default=company_id, on_delete=models.PROTECT)
+    objects = ScopedManager()
+    name = models.CharField(max_length=150)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    account = models.ForeignKey(Account, on_delete=models.PROTECT)
+    cost_centre = models.ForeignKey(CostCentre, null=True, blank=True, on_delete=models.PROTECT)
+    amount = models.DecimalField(max_digits=24, decimal_places=2)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+
+from .stock_models import StockMaster, StockProduct, StockOrder, StockEntry, StockLayer, StockConsumption, StockPrice, SupplierQuote
+
+from .bank_models import BankProfile, BankStatement, BankTransaction, BankReconciliation, BankReconcileLink, ChequeBook, BankCheque, BankDeposit, BankDepositLine, BankPaymentInstruction
+
+
+class VoucherSequence(models.Model):
+    company=models.ForeignKey(Book,default=company_id,on_delete=models.PROTECT)
+    objects=ScopedManager()
+    kind=models.CharField(max_length=25)
+    next_number=models.PositiveBigIntegerField(default=1)
+    class Meta:
+        constraints=[models.UniqueConstraint(fields=['company','kind'],name='accounting_voucher_sequence_kind')]
+
+
+class VoucherSubmission(models.Model):
+    company=models.ForeignKey(Book,default=company_id,on_delete=models.PROTECT)
+    objects=ScopedManager()
+    command=models.UUIDField(unique=True)
+    digest=models.CharField(max_length=64)
+    result=models.JSONField(default=dict)
+    actor=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT)
+    created_at=models.DateTimeField(auto_now_add=True)
